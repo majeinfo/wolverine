@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"wolverine/internal/event"
+	"wolverine/internal/logfile"
 )
 
 // The formats of the file.
@@ -73,6 +74,15 @@ func (f *File) Execute(_ context.Context, a *event.Alert) error {
 		return err
 	}
 	return fh.Close()
+}
+
+// Rotate saves the file under Path+suffix (see logfile.Save): the next
+// alert starts a new one. It returns the name it was saved under, "" if
+// there was nothing to save.
+func (f *File) Rotate(suffix string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return logfile.Save(f.Path, suffix)
 }
 
 // json returns the alert as one JSON line, with at most MaxEvents events

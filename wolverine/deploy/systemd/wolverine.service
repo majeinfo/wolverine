@@ -5,6 +5,10 @@
 #
 # The sources of the configuration must use "follow: true": otherwise
 # wolverine reads them once and the service stops.
+#
+#   systemctl reload wolverine    reload the configuration (SIGHUP); an
+#                                 invalid one is logged and not used
+#   wolverine logrotate           rotate the files it writes (SIGUSR1)
 
 [Unit]
 Description=Wolverine log analyzer
@@ -14,7 +18,10 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/wolverine -config /etc/wolverine/wolverine.yaml
+ExecStart=/usr/local/bin/wolverine -config /etc/wolverine/wolverine.yaml -pid-file /run/wolverine/wolverine.pid
+# The configuration is checked, then wolverine continues with it from where
+# it was. "wolverine reload" does the same with the pid file.
+ExecReload=/bin/kill -HUP $MAINPID
 # Secrets referenced by the configuration (smtp.password_env,
 # webhook.url_env, webhook.headers_env...). Optional.
 EnvironmentFile=-/etc/wolverine/wolverine.env
@@ -40,6 +47,14 @@ CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 # /var/lib/wolverine/.ssh/.
 StateDirectory=wolverine
 StateDirectoryMode=0700
+# /run/wolverine: the pid file, read by "wolverine reload" and "wolverine
+# logrotate".
+RuntimeDirectory=wolverine
+RuntimeDirectoryMode=0755
+# /var/log/wolverine: where to write the -events and -alerts files and those
+# of the file actions (rotated by /etc/logrotate.d/wolverine).
+LogsDirectory=wolverine
+LogsDirectoryMode=0750
 UMask=0077
 
 # Hardening.

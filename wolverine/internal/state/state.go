@@ -71,6 +71,22 @@ type Store struct {
 	dirty   bool
 }
 
+// Memory returns an empty store that is never written to a file: it keeps
+// the state of an engine without a state file, to hand it to the next one
+// on a reload.
+func Memory() *Store {
+	return &Store{sources: map[string]*Source{}, rules: map[string]json.RawMessage{}}
+}
+
+// SetPath changes the file the store is saved to ("": none), e.g. when a
+// reloaded configuration changes state_file. The next Save writes it.
+func (s *Store) SetPath(path string) {
+	if path != s.path {
+		s.path = path
+		s.dirty = true
+	}
+}
+
 // Open loads the state file. A missing file gives an empty store; an
 // unreadable or invalid one is an error, rather than silently reading every
 // source again from the start.
@@ -277,7 +293,7 @@ func (s *Store) SetUndos(undos []Undo) {
 // Save writes the file if something changed. It is replaced atomically, so
 // a crash never leaves it half written. The directory is created if needed.
 func (s *Store) Save() error {
-	if !s.dirty {
+	if !s.dirty || s.path == "" {
 		return nil
 	}
 	b, err := json.MarshalIndent(file{Version: version, Sources: s.sources, Rules: s.rules, Alerts: s.alerts, Undos: s.undos}, "", "  ")

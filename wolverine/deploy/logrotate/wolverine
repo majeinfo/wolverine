@@ -1,0 +1,22 @@
+# Rotates the files wolverine writes in /var/log/wolverine (LogsDirectory of
+# the service): the -events and -alerts files and those of the file actions.
+# Installed by "sudo make install" in /etc/logrotate.d/wolverine.
+#
+# logrotate renames the files, then "wolverine logrotate" (SIGUSR1) makes
+# wolverine reopen them: a file already renamed is not saved again.
+# Without logrotate, "wolverine logrotate" alone saves them as
+# FILE.YYYYMMDD-HHMMSS.
+
+/var/log/wolverine/*.json /var/log/wolverine/*.log {
+    su wolverine wolverine
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        /usr/local/bin/wolverine logrotate >/dev/null 2>&1 || true
+    endscript
+}

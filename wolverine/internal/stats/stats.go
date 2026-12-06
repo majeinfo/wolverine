@@ -123,6 +123,19 @@ type Store struct {
 
 // New creates a store, with the ids of the sources and rules, so that they
 // are reported even before they count anything.
+// Add adds the counters of sources and rules not counted yet, e.g. those of a
+// reloaded configuration. The others keep theirs.
+func (s *Store) Add(sources, rules []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range sources {
+		s.total.source(id)
+	}
+	for _, id := range rules {
+		s.total.rule(id)
+	}
+}
+
 func New(sources, rules []string) *Store {
 	s := &Store{total: newCounts()}
 	s.started = s.now()

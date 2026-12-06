@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -47,11 +48,19 @@ type Engine struct {
 	detector   *detection.Engine
 	routes     map[string][]action.Action
 	undo       *action.Scheduler
-	state      *state.Store // nil: positions are not saved
-	history    history
-	stats      *stats.Store
-	watchers   hub
-	info       Info
+	// state holds the positions of the sources, the data of the rules, the
+	// alerts and the undos: saved in the state file if persist, else only
+	// kept in memory, for the engine of a reload.
+	state   *state.Store
+	persist bool
+	// actions are the actions built, by id (nil: disabled).
+	actions map[string]action.Action
+	// handoff is set by Handoff: Run stops for a reload.
+	handoff  atomic.Bool
+	history  history
+	stats    *stats.Store
+	watchers hub
+	info     Info
 
 	// MaxLifetime is how long the data memorized by the rules and the
 	// alerts raised are kept (from max_lifetime, DefaultMaxLifetime if not
@@ -104,6 +113,74 @@ func (m AlertEvents) apply(a *event.Alert) *event.Alert {
 
 // New builds the engine described by the configuration.
 func New(cfg *config.Config) (*Engine, error) {
+	return build(cfg, nil, false)
+}
+
+// Check builds the engine described by the configuration without starting
+// it nor reading its state file, to tell whether the configuration is
+// valid (e.g. before a reload). Nothing is logged.
+func Check(cfg *config.Config) error {
+	_, err := build(cfg, state.Memory(), true)
+	return err
+}
+
+// Reload builds the engine of a new configuration, to run instead of prev,
+// which must be stopped (its Run returned, after Handoff): it continues
+// from where prev stopped (the positions of the sources, the events counted
+// by the rules that did not change, the alerts, the undos planned), with
+// its counters, even without a state file.
+func Reload(cfg *config.Config, prev *Engine) (*Engine, error) {
+	prev.state.SetPath(cfg.StateFile)
+	e, err := build(cfg, prev.state, false)
+	if err != nil {
+		return nil, err
+	}
+	var sources, rules []string
+	for _, s := range e.info.Sources {
+		sources = append(sources, s.ID)
+	}
+	for _, r := range e.info.Rules {
+		rules = append(rules, r.ID)
+	}
+	prev.stats.Add(sources, rules)
+	e.stats = prev.stats
+	e.info.Started = e.stats.Started()
+	return e, nil
+}
+
+// RotateFiles saves the files of the file actions under their name plus
+// suffix: the next alerts start new files. It returns the names of the
+// files saved.
+func (e *Engine) RotateFiles(suffix string) ([]string, error) {
+	var saved []string
+	var errs []error
+	ids := slices.Sorted(maps.Keys(e.actions))
+	for _, id := range ids {
+		r, ok := e.actions[id].(interface {
+			Rotate(suffix string) (string, error)
+		})
+		if !ok {
+			continue
+		}
+		name, err := r.Rotate(suffix)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("action %s: %w", id, err))
+		case name != "":
+			saved = append(saved, name)
+		}
+	}
+	return saved, errors.Join(errs...)
+}
+
+// Handoff tells Run, before its context is cancelled, that it stops for a
+// reload: what is not done yet (undos...) is handed to the next engine,
+// not lost.
+func (e *Engine) Handoff() { e.handoff.Store(true) }
+
+// build builds an engine. st is the state to start from (nil: the state
+// file of the configuration, if any); quiet logs nothing (Check).
+func build(cfg *config.Config, st *state.Store, quiet bool) (*Engine, error) {
 	inputs, err := buildSources(cfg.Sources)
 	if err != nil {
 		return nil, err
@@ -150,8 +227,11 @@ func New(cfg *config.Config) (*Engine, error) {
 		return nil, fmt.Errorf("memory_limit: %d: a percentage of the memory, from 1 to 100 (0: no limit)", percent)
 	}
 	memory, err := newMemoryGuard(percent)
-	if err != nil {
+	if err != nil && !quiet {
 		log.Printf("warning: no memory limit: %v", err)
+	}
+	if quiet {
+		return &Engine{}, nil
 	}
 	describe(cfg)
 	verbose.Infof("maximum lifetime of the memorized data and alerts: %s", lifetime)
@@ -178,6 +258,8 @@ func New(cfg *config.Config) (*Engine, error) {
 		detector:    &detection.Engine{Rules: rules},
 		routes:      routes,
 		undo:        action.NewScheduler(undos, actions),
+		actions:     actions,
+		persist:     cfg.StateFile != "",
 		stats:       stats.New(sourceIDs, ruleIDs),
 		info:        info,
 		MaxLifetime: lifetime,
@@ -186,36 +268,41 @@ func New(cfg *config.Config) (*Engine, error) {
 	}
 	e.info.Started = e.stats.Started()
 	e.undo.Report = e.recordAction
-	if len(undos) > 0 && cfg.StateFile == "" {
+	if len(undos) > 0 && cfg.StateFile == "" && st == nil {
 		log.Print("warning: without a state file, the actions not undone yet when wolverine stops are never undone")
 	}
-	if cfg.StateFile != "" {
+	switch {
+	case st != nil:
+		e.state = st
+	case cfg.StateFile != "":
 		if e.state, err = state.Open(cfg.StateFile); err != nil {
 			return nil, err
 		}
-		// Forget the sources removed from the configuration; disabled ones
-		// keep their position.
-		var ids []string
-		for _, s := range cfg.Sources {
-			ids = append(ids, s.ID)
-		}
-		e.state.Retain(ids)
-		if err := e.resume(); err != nil {
-			return nil, err
-		}
-		e.restoreRules(time.Now().Add(-lifetime))
-		// The alerts first: restoring the undos may add to their action
-		// logs.
-		if saved := e.state.Alerts(); len(saved) > 0 {
-			n := e.history.restore(saved, time.Now().Add(-lifetime))
-			verbose.Infof("state file: %d alerts restored, %d expired", n, len(saved)-n)
-		}
-		var pending []action.Pending
-		for _, u := range e.state.Undos() {
-			pending = append(pending, action.Pending(u))
-		}
-		e.undo.Restore(pending)
+	default:
+		e.state = state.Memory()
 	}
+	// Forget the sources removed from the configuration; disabled ones
+	// keep their position.
+	var ids []string
+	for _, s := range cfg.Sources {
+		ids = append(ids, s.ID)
+	}
+	e.state.Retain(ids)
+	if err := e.resume(); err != nil {
+		return nil, err
+	}
+	e.restoreRules(time.Now().Add(-lifetime))
+	// The alerts first: restoring the undos may add to their action
+	// logs.
+	if saved := e.state.Alerts(); len(saved) > 0 {
+		n := e.history.restore(saved, time.Now().Add(-lifetime))
+		verbose.Infof("state file: %d alerts restored, %d expired", n, len(saved)-n)
+	}
+	var pending []action.Pending
+	for _, u := range e.state.Undos() {
+		pending = append(pending, action.Pending(u))
+	}
+	e.undo.Restore(pending)
 	return e, nil
 }
 
@@ -539,7 +626,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer expireTicker.Stop()
 
 	var tick <-chan time.Time
-	if e.state != nil {
+	if e.persist {
 		t := time.NewTicker(stateSaveInterval)
 		defer t.Stop()
 		tick = t.C
@@ -620,9 +707,9 @@ loop:
 	// After the actions: the watchers get what they did.
 	e.watchers.close()
 	e.saveState()
-	if pending, _ := e.undo.Pending(); len(pending) > 0 {
+	if pending, _ := e.undo.Pending(); len(pending) > 0 && !e.handoff.Load() {
 		where := "saved in the state file"
-		if e.state == nil {
+		if !e.persist {
 			where = "lost: no state file"
 		}
 		log.Printf("%d actions not undone yet (%s), the first one due at %s", len(pending), where, pending[0].Due.Format(time.DateTime))
@@ -643,9 +730,6 @@ loop:
 }
 
 func (e *Engine) setPosition(it item) {
-	if e.state == nil {
-		return
-	}
 	id := it.in.source.Name()
 	var err error
 	if it.start != nil {
@@ -661,9 +745,6 @@ func (e *Engine) setPosition(it item) {
 }
 
 func (e *Engine) saveState() {
-	if e.state == nil {
-		return
-	}
 	for _, r := range e.detector.Rules {
 		data, changed, err := r.Save()
 		if err != nil {
@@ -686,7 +767,9 @@ func (e *Engine) saveState() {
 		log.Print(err)
 		return
 	}
-	verbose.Debugf("state saved in %s", e.state.Path())
+	if e.persist {
+		verbose.Debugf("state saved in %s", e.state.Path())
+	}
 }
 
 // read sends the events of one source until it is exhausted or ctx is

@@ -21,6 +21,7 @@ within 5 minutes.
 
 - [Build](#build)
 - [Run](#run)
+  - [Reload and log rotation](#reload-and-log-rotation)
 - [Configure](#configure)
   - [Configuration directory](#configuration-directory)
   - [Variables](#variables)
@@ -76,12 +77,14 @@ bin/wolverine -config config/wolverine.yaml
 | `-log-ttl DURATION` | how old a log line can be, by its time in the log: older lines are discarded when read, and forgotten from memory and the state file, e.g. `30m`; overrides `log_ttl` (default `1h`). See [log TTL](#log-ttl-and-memory-limit) |
 | `-memory-limit PERCENT` | percentage of the memory wolverine may use; overrides `memory_limit` (default `60`, `0`: no limit). See [memory limit](#log-ttl-and-memory-limit) |
 | `-events FILE` | append every event, after parsing and enrichment, as a JSON line to FILE (`-` for stdout) |
+| `-alerts FILE` | append the alerts as JSON lines to FILE instead of stdout |
+| `-pid-file FILE` | write the process id to FILE, for [`wolverine reload` and `wolverine logrotate`](#reload-and-log-rotation) |
 | `-detailed-events` | include in the alerts written to stdout the events (log lines) that raised them |
 | `-minimal-events` | include in the alerts written to stdout only the last event, the one that raised them |
 | `-v` | describe the configuration and what wolverine does (alerts, actions run, log rotations...) |
 | `-v -v` or `-vv` | debugging details: rule counters per IP, every unparsed line, each action started... |
 
-- **stdout** receives the alerts, one JSON object per line. They do not
+- **stdout** receives the alerts (unless `-alerts FILE`), one JSON object per line. They do not
   include the log lines that raised them, unless `-minimal-events` (the
   last one) or `-detailed-events` (all of them) is given.
 - **stderr** receives the logs: errors, the summary at exit and the `-v`
@@ -90,6 +93,60 @@ bin/wolverine -config config/wolverine.yaml
 Wolverine stops cleanly on Ctrl-C or SIGTERM: the queued actions run and the
 position of each source is saved. Sources with `follow: false` are read once
 and wolverine exits when they are all done.
+
+### Reload and log rotation
+
+Two commands act on a running wolverine, by sending it a signal. They find
+it with its pid file: start wolverine with `-pid-file FILE`, and give the
+same `-pid-file FILE` to the commands (default
+`/run/wolverine/wolverine.pid`, the one of the [service](#install-as-a-service)).
+
+```bash
+bin/wolverine -config wolverine.yaml -pid-file run/wolverine.pid -events events.json -alerts alerts.json
+bin/wolverine reload -pid-file run/wolverine.pid       # SIGHUP
+bin/wolverine logrotate -pid-file run/wolverine.pid    # SIGUSR1
+```
+
+The commands only send the signal: the result is in wolverine's log. They
+refuse a pid file that names a process that is not wolverine (a stale pid
+file).
+
+**`reload` (SIGHUP)** reads the configuration again (with the command-line
+options, which still override it):
+
+1. **It is checked first.** If it is invalid (a syntax error, an unknown
+   action, a CEL error...), wolverine logs why and keeps running with the
+   current one:
+   ```
+   wolverine: reload: wolverine.yaml: rule "brute": count must be at least 1 (the current configuration is kept)
+   ```
+2. **Then wolverine continues with it from where it was,** as after a
+   restart with a state file, but without one too: the sources resume
+   after the last line processed (nothing is read twice), the rules that did
+   not change keep the events they counted, the alerts and their action
+   logs are kept, the planned undos still run, and the dashboard counters
+   go on. The actions queued run before the switch, so a reload may wait
+   for a slow webhook or SMTP server.
+3. **What changes:** everything in the configuration: sources, rules,
+   actions, exclude lists, `http` (the web server is restarted if its
+   address or token changed), `state_file` (the state is written to the new
+   file). The dashboard's live alert stream reconnects by itself.
+
+**`logrotate` (SIGUSR1)** rotates the files wolverine writes: the
+`-events` and `-alerts` files, and those of the [file](#file-append-the-alerts-to-a-file)
+actions.
+
+- **Alone,** it saves each one as `FILE.YYYYMMDD-HHMMSS` (`-2`, `-3`... if
+  that name is taken) and starts a new file. Empty files are left as they
+  are.
+  ```
+  wolverine: logrotate: saved alerts.json.20261206-173703, events.json.20261206-173703, actions.log.20261206-173703
+  ```
+- **With logrotate,** which renames the files first, wolverine sees that
+  and only reopens them (no second copy). Call `wolverine logrotate` in
+  its `postrotate` script: the service installs such a configuration
+  (`/etc/logrotate.d/wolverine`, for `/var/log/wolverine/*.json` and
+  `*.log`).
 
 ### Checking a configuration
 
@@ -1463,6 +1520,7 @@ This installs:
 | `/etc/wolverine/wolverine.env` | the secrets (`*_env` variables), mode 0600. Only created if missing |
 | `/etc/systemd/system/wolverine.service` | the systemd unit |
 | `/usr/lib/sysusers.d/wolverine.conf` | creates the `wolverine` system user |
+| `/etc/logrotate.d/wolverine` | rotates `/var/log/wolverine/*.json` and `*.log` weekly, then runs `wolverine logrotate`. Kept if it exists (the new one is `wolverine.new`) |
 
 `PREFIX` (default `/usr/local`) and `SYSCONFDIR` (default `/etc`) change the
 locations. `DESTDIR` installs into a staging directory for packaging, without
@@ -1504,14 +1562,21 @@ What the service can do:
     such as `/var/log/messages`. If you would rather give the `wolverine`
     user access to those files yourself (ACL, group), remove the two
     `Capabilit…` lines from the unit.
-- **Writing:** only `/var/lib/wolverine` (the state file and `.ssh`).
+- **Writing:** only `/var/lib/wolverine` (the state file and `.ssh`),
+  `/var/log/wolverine` (for `-events`, `-alerts` and the file actions) and
+  `/run/wolverine` (the pid file).
 - **Hardening:**
   - The rest of the system is read-only.
   - `/home` and `/tmp` are hidden.
   - System calls are filtered.
   - Only IP and local sockets are allowed.
 
-After changing the configuration: `sudo systemctl restart wolverine`.
+After changing the configuration: `sudo systemctl reload wolverine` (or
+`sudo wolverine reload`). It is checked first: if it is invalid, the
+current one keeps running and `journalctl -u wolverine` says why. To write
+the alerts or events to files, add `-alerts /var/log/wolverine/alerts.json`
+or `-events /var/log/wolverine/events.json` to `ExecStart` (with
+`systemctl edit wolverine`): logrotate rotates them.
 
 To uninstall:
 
@@ -1543,6 +1608,7 @@ internal/
   action/                 dispatcher, undo scheduler, email, ssh, webhook, awswaf, file
   awsconf/                AWS credentials and region (aws-s3, aws-waf-ipset)
   state/                  state file (positions, rule data, alerts, undos)
+  logfile/                files rotated on SIGUSR1 (-events, -alerts)
   stats/                  counters by minute
   web/                    web server: REST API, dashboard (web/ui)
   verbose/                -v / -v -v logging

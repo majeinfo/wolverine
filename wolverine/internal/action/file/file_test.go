@@ -103,3 +103,22 @@ func TestRotation(t *testing.T) {
 		t.Error("no error")
 	}
 }
+
+// Rotate saves the file: the next alert starts a new one.
+func TestFileRotate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "alerts.json")
+	f := &File{ID: "f", Path: path, Format: JSON}
+	if name, err := f.Rotate(".r"); name != "" || err != nil {
+		t.Errorf("no file yet: %q %v", name, err)
+	}
+	f.Execute(context.Background(), alert("a1", "x"))
+	if name, err := f.Rotate(".r"); name != path+".r" || err != nil {
+		t.Fatalf("rotate: %q %v", name, err)
+	}
+	f.Execute(context.Background(), alert("a2", "y"))
+	old, _ := os.ReadFile(path + ".r")
+	cur, _ := os.ReadFile(path)
+	if !strings.Contains(string(old), `"a1"`) || !strings.Contains(string(cur), `"a2"`) || strings.Contains(string(cur), `"a1"`) {
+		t.Errorf("old %s\nnew %s", old, cur)
+	}
+}

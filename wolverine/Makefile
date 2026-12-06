@@ -83,6 +83,12 @@ install: $(BIN)
 			install -m 0644 "$$f" "$$dest"; \
 		fi; \
 	done
+	@# The logrotate configuration: kept if it exists, like the others.
+	@mkdir -p $(DESTDIR)$(SYSCONFDIR)/logrotate.d
+	@dest=$(DESTDIR)$(SYSCONFDIR)/logrotate.d/wolverine; \
+	if [ -e "$$dest" ]; then dest="$$dest.new"; echo "$(SYSCONFDIR)/logrotate.d/wolverine exists: kept, the new one is wolverine.new"; fi; \
+	sed -e 's|/usr/local/bin/wolverine|$(BINDIR)/wolverine|g' deploy/logrotate/wolverine > "$$dest"; \
+	chmod 0644 "$$dest"
 	install -D -m 0644 deploy/systemd/wolverine.sysusers $(DESTDIR)$(SYSUSERSDIR)/wolverine.conf
 	@mkdir -p $(DESTDIR)$(UNITDIR)
 	sed -e 's|/usr/local/bin/wolverine|$(BINDIR)/wolverine|g' \
@@ -96,6 +102,7 @@ ifeq ($(DESTDIR),)
 	@echo "Installed. Review $(CONFDIR)/wolverine.yaml (and $(CONFDIR)/wolverine.env), then:"
 	@echo "  systemctl enable --now wolverine"
 	@echo "  journalctl -u wolverine -f"
+	@echo "After a change of the configuration: systemctl reload wolverine"
 endif
 
 uninstall:
